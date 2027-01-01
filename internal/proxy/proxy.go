@@ -1,15 +1,19 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -95,83 +99,7 @@ func (p *ProxyServer) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to parse target URL: %w", err)
 	}
 
-	reverseProxy := httputil.NewSingleHostReverseProxy(targetURL)
-	reverseProxy.Transport = &http.Transport{
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: false,
-		},
-	}
-
-	reverseProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		log.Printf("[Proxy Error] %s %s: %v", r.Method, r.URL.Path, err)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadGateway)
-		w.Write([]byte(fmt.Sprintf(`{"error": {"message": "Proxy error: %v", "type": "proxy_error"}}`, err)))
-	}
-
-	reverseProxy.Director = func(req *http.Request) {
-		req.URL.Scheme = targetURL.Scheme
-		req.URL.Host = targetURL.Host
-		req.Host = targetURL.Host
-
-		// 处理路径前缀替换
-		// 如果目标 URL 包含路径（如 /v2），我们将原始请求的 /v1 替换为该路径
-		originalPath := req.URL.Path
-		if targetURL.Path != "" && targetURL.Path != "/" {
-			targetPath := strings.TrimSuffix(targetURL.Path, "/")
-			if strings.HasPrefix(req.URL.Path, "/v1/") {
-				req.URL.Path = targetPath + req.URL.Path[3:]
-			} else if req.URL.Path == "/v1" {
-				req.URL.Path = targetPath
-			}
-		}
-
-		log.Printf("[Proxy] %s %s -> %s://%s%s", req.Method, originalPath, req.URL.Scheme, req.URL.Host, req.URL.Path)
-	}
-
-	reverseProxy.ModifyResponse = func(resp *http.Response) error {
-		resp.Header.Set("Access-Control-Allow-Origin", "*")
-		resp.Header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		resp.Header.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		return nil
-	}
-
-	models := config.GetModels()
-
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "OPTIONS" {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-
-		if r.URL.Path == "/v1/models" && r.Method == "GET" {
-			modelList := make([]map[string]interface{}, 0)
-			for _, model := range models {
-				modelList = append(modelList, map[string]interface{}{
-					"id":       model,
-					"object":   "model",
-					"owned_by": "custom",
-				})
-			}
-
-			response := map[string]interface{}{
-				"object": "list",
-				"data":   modelList,
-			}
-			responseBytes, _ := json.Marshal(response)
-
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-			w.WriteHeader(http.StatusOK)
-			w.Write(responseBytes)
-			return
-		}
-
-		reverseProxy.ServeHTTP(w, r)
-	})
+	handler := newProxyHandler(targetURL, config.GetModels(), config.GetModelMapping())
 
 	p.running = true
 	p.mu.Unlock()
@@ -248,4 +176,172 @@ func CheckPortStatus(port int) (available bool, processInfo string) {
 		return true, ""
 	}
 	return false, "端口被占用"
+}
+
+func collectExposedModels(models []string, modelMapping map[string]string) []string {
+	seen := make(map[string]struct{}, len(models)+len(modelMapping))
+	result := make([]string, 0, len(models)+len(modelMapping))
+	for _, model := range models {
+		if model == "" {
+			continue
+		}
+		if _, ok := seen[model]; ok {
+			continue
+		}
+		seen[model] = struct{}{}
+		result = append(result, model)
+	}
+	if len(modelMapping) > 0 {
+		aliases := make([]string, 0, len(modelMapping))
+		for alias := range modelMapping {
+			if alias == "" {
+				continue
+			}
+			if _, ok := seen[alias]; ok {
+				continue
+			}
+			aliases = append(aliases, alias)
+		}
+		sort.Strings(aliases)
+		result = append(result, aliases...)
+	}
+	return result
+}
+
+func rewriteModelInRequest(req *http.Request, modelMapping map[string]string) {
+	if len(modelMapping) == 0 || req.Body == nil {
+		return
+	}
+	ct := strings.ToLower(req.Header.Get("Content-Type"))
+	if !strings.Contains(ct, "application/json") {
+		return
+	}
+	bodyBytes, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	if err != nil {
+		req.Body = io.NopCloser(bytes.NewReader(nil))
+		return
+	}
+	restore := func(b []byte) {
+		req.Body = io.NopCloser(bytes.NewReader(b))
+		req.ContentLength = int64(len(b))
+		req.Header.Set("Content-Length", strconv.Itoa(len(b)))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(b)), nil
+		}
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+		restore(bodyBytes)
+		return
+	}
+	rawModel, ok := payload["model"]
+	if !ok {
+		restore(bodyBytes)
+		return
+	}
+	var clientModel string
+	if err := json.Unmarshal(rawModel, &clientModel); err != nil {
+		restore(bodyBytes)
+		return
+	}
+	targetModel, mapped := modelMapping[clientModel]
+	if !mapped || targetModel == "" || targetModel == clientModel {
+		restore(bodyBytes)
+		return
+	}
+	encodedModel, err := json.Marshal(targetModel)
+	if err != nil {
+		restore(bodyBytes)
+		return
+	}
+	payload["model"] = encodedModel
+	updatedBytes, err := json.Marshal(payload)
+	if err != nil {
+		restore(bodyBytes)
+		return
+	}
+	log.Printf("[Proxy] Model mapped: %s -> %s", clientModel, targetModel)
+	restore(updatedBytes)
+}
+
+func newProxyHandler(targetURL *url.URL, models []string, modelMapping map[string]string) http.Handler {
+	reverseProxy := httputil.NewSingleHostReverseProxy(targetURL)
+	reverseProxy.Transport = &http.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: false,
+		},
+	}
+
+	reverseProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		log.Printf("[Proxy Error] %s %s: %v", r.Method, r.URL.Path, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		w.Write([]byte(fmt.Sprintf(`{"error": {"message": "Proxy error: %v", "type": "proxy_error"}}`, err)))
+	}
+
+	reverseProxy.Director = func(req *http.Request) {
+		req.URL.Scheme = targetURL.Scheme
+		req.URL.Host = targetURL.Host
+		req.Host = targetURL.Host
+
+		// 处理路径前缀替换
+		// 如果目标 URL 包含路径（如 /v2），我们将原始请求的 /v1 替换为该路径
+		originalPath := req.URL.Path
+		if targetURL.Path != "" && targetURL.Path != "/" {
+			targetPath := strings.TrimSuffix(targetURL.Path, "/")
+			if strings.HasPrefix(req.URL.Path, "/v1/") {
+				req.URL.Path = targetPath + req.URL.Path[3:]
+			} else if req.URL.Path == "/v1" {
+				req.URL.Path = targetPath
+			}
+		}
+
+		rewriteModelInRequest(req, modelMapping)
+		log.Printf("[Proxy] %s %s -> %s://%s%s", req.Method, originalPath, req.URL.Scheme, req.URL.Host, req.URL.Path)
+	}
+
+	reverseProxy.ModifyResponse = func(resp *http.Response) error {
+		resp.Header.Set("Access-Control-Allow-Origin", "*")
+		resp.Header.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		resp.Header.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		return nil
+	}
+
+	exposedModels := collectExposedModels(models, modelMapping)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "OPTIONS" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
+		if r.URL.Path == "/v1/models" && r.Method == "GET" {
+			modelList := make([]map[string]interface{}, 0, len(exposedModels))
+			for _, model := range exposedModels {
+				modelList = append(modelList, map[string]interface{}{
+					"id":       model,
+					"object":   "model",
+					"owned_by": "custom",
+				})
+			}
+
+			response := map[string]interface{}{
+				"object": "list",
+				"data":   modelList,
+			}
+			responseBytes, _ := json.Marshal(response)
+
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.WriteHeader(http.StatusOK)
+			w.Write(responseBytes)
+			return
+		}
+
+		reverseProxy.ServeHTTP(w, r)
+	})
 }

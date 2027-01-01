@@ -10,7 +10,8 @@ import (
 type Provider struct {
 	Name       string   `json:"name"`
 	OpenAIBase string   `json:"openai_base"`
-	Models     []string `json:"models"`
+	Models       []string          `json:"models"`
+	ModelMapping map[string]string `json:"model_mapping,omitempty"`
 }
 
 type Config struct {
@@ -156,4 +157,16 @@ func GetModels() []string {
 		return []string{}
 	}
 	return provider.Models
+}
+
+func GetModelMapping() map[string]string {
+	provider := GetActiveProvider()
+	if provider == nil || len(provider.ModelMapping) == 0 {
+		return nil
+	}
+	m := make(map[string]string, len(provider.ModelMapping))
+	for k, v := range provider.ModelMapping {
+		m[k] = v
+	}
+	return m
 }
